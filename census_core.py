@@ -48,17 +48,9 @@ STATES = {
     "72": "Puerto Rico",
 }
 
-# PlanRVA's 8 member localities: Charles City, Chesterfield, Goochland, Hanover,
-# Henrico, New Kent, Powhatan, and Richmond city.
-PLANRVA_LOCALITIES = ["036", "041", "075", "085", "087", "127", "145", "760"]
-
-# PlanRVA plus the Tri-Cities area (the broader set from the original notebook),
-# kept for anyone who wants it: adds Prince George, Dinwiddie, Colonial Heights,
-# Hopewell and Petersburg.
-GREATER_RICHMOND_LOCALITIES = PLANRVA_LOCALITIES + ["149", "053", "570", "670", "730"]
-
-# Back-compat alias - some older code may still refer to this name.
-DEFAULT_VA_LOCALITIES = PLANRVA_LOCALITIES
+# PlanRVA region plus Tri-Cities (the localities from the original notebook)
+DEFAULT_VA_LOCALITIES = ["760", "041", "087", "085", "075", "145", "127", "036",
+                         "149", "053", "570", "670", "730"]
 
 # ACS special values (jam values) that mean "not available"
 _MOE_CONTROLLED = -555555555   # MOE not applicable because the estimate is controlled -> 0
@@ -233,86 +225,6 @@ def table_info(year, table):
     }
     _table_cache[k] = info
     return info
-
-
-# ---------------------------------------------------------------------------
-# Any 2020 Census (decennial) table by number (P1, P12, H1, DP1, PCT12, ...)
-# ---------------------------------------------------------------------------
-# Tried in this order: the small, simple redistricting file first, then the
-# much larger detailed file, then the summary profile. Table numbers can
-# look alike across these three files but mean different things, so only
-# the first one that actually has the requested table wins.
-DECENNIAL_SOURCES = [
-    ("dec/pl", "2020 Census Redistricting Data (PL 94-171)", "block group"),
-    ("dec/dhc", "2020 Census Demographic and Housing Characteristics", "block group"),
-    ("dec/dp", "2020 Census Demographic Profile", "tract"),
-]
-_dec_table_cache = {}
-
-
-def decennial_table_info(table):
-    table = table.strip().upper()
-    if not re.fullmatch(r"[A-Z]{1,4}\d{1,4}[A-Z]{0,2}", table):
-        raise CensusError(f"“{table}” doesn't look like a 2020 Census table number. "
-                          "Examples: P1 (race), P12 (age/sex), H1 (housing), DP1 (profile).")
-    if table in _dec_table_cache:
-        return _dec_table_cache[table]
-    tried = []
-    for path, source, smallest in DECENNIAL_SOURCES:
-        try:
-            r = _get(f"{API_BASE}/2020/{path}/groups/{table}.json")
-        except requests.RequestException as e:
-            tried.append(f"{source}: could not reach it ({e})")
-            continue
-        if r.status_code == 404:
-            tried.append(f"{source}: no table {table}")
-            continue
-        if r.status_code != 200:
-            tried.append(f"{source}: error {r.status_code}")
-            continue
-        try:
-            variables = r.json()["variables"]
-        except (ValueError, KeyError):
-            tried.append(f"{source}: could not read its description of {table}")
-            continue
-        title = ""
-        try:
-            g2 = _get(f"{API_BASE}/2020/{path}/groups.json", want_json=True)
-            title = next((g["description"] for g in g2.get("groups", []) if g["name"] == table), "")
-        except (requests.RequestException, ValueError):
-            pass
-        # A real data column's suffix is a single letter (N, C, P, ...); an
-        # annotation/footnote flag's suffix always ends in an extra "A".
-        data_vars = sorted(v for v in variables if v.startswith(table + "_") and not v.endswith("A"))
-        if not title and data_vars:
-            title = variables[data_vars[0]].get("concept", "")
-        info = {
-            "table": table, "path": path, "source": source, "smallest": smallest,
-            "title": (title or table).strip(), "variables": data_vars,
-            "labels": {v: clean_label(variables[v]["label"]) for v in data_vars},
-        }
-        _dec_table_cache[table] = info
-        return info
-    raise CensusError(f"Table {table} is not in any 2020 Census file. Checked: "
-                      f"{'; '.join(tried)}. Check the number at data.census.gov.")
-
-
-def decennial_custom_group(table):
-    """Build a topic for any 2020 Census table, in the same shape as a
-    VARIABLE_GROUPS entry - no margin-of-error variant, since the decennial
-    Census is a full count, not a sample."""
-    info = decennial_table_info(table)
-    cols = info["variables"]
-    return {
-        "label": f"{info['table']}: {info['title']}",
-        "description": f"{info['source']}, table {info['table']}, {len(cols)} columns.",
-        "dataset": "dec", "path": info["path"], "source": info["source"],
-        "table": info["table"], "smallest": info["smallest"],
-        "variables": [f"group({info['table']})"],
-        "rename_map": {v: v for v in cols},
-        "definitions": {v: info["labels"][v] for v in cols},
-        "map_field": cols[0] if cols else None,
-    }
 
 
 def custom_group(year, table, include_moe=True):
@@ -490,7 +402,7 @@ def data_dictionary(gdf, group_key):
         "GEOID": "Census geographic identifier (join key)",
         "GEO_NAME": "Census name of the area",
         "locality": "County or independent city",
-        "year": "Data year (end year of the ACS 5-year period, or 2020 for decennial Census data)",
+        "year": "Data year (end year of the ACS 5-year period)",
         "source": "Census product the data comes from",
         "AREALAND": "Land area in square meters",
         "AREAWATER": "Water area in square meters",
