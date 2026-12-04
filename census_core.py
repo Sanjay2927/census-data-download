@@ -48,9 +48,17 @@ STATES = {
     "72": "Puerto Rico",
 }
 
-# PlanRVA region plus Tri-Cities (the localities from the original notebook)
-DEFAULT_VA_LOCALITIES = ["760", "041", "087", "085", "075", "145", "127", "036",
-                         "149", "053", "570", "670", "730"]
+# PlanRVA's 8 member localities: Charles City, Chesterfield, Goochland, Hanover,
+# Henrico, New Kent, Powhatan, and Richmond city.
+PLANRVA_LOCALITIES = ["036", "041", "075", "085", "087", "127", "145", "760"]
+
+# PlanRVA plus the Tri-Cities area (the broader set from the original notebook),
+# kept for anyone who wants it: adds Prince George, Dinwiddie, Colonial Heights,
+# Hopewell and Petersburg.
+GREATER_RICHMOND_LOCALITIES = PLANRVA_LOCALITIES + ["149", "053", "570", "670", "730"]
+
+# Back-compat alias - some older code may still refer to this name.
+DEFAULT_VA_LOCALITIES = PLANRVA_LOCALITIES
 
 # ACS special values (jam values) that mean "not available"
 _MOE_CONTROLLED = -555555555   # MOE not applicable because the estimate is controlled -> 0
@@ -140,7 +148,6 @@ def acs_years_available(first=2019, last=None):
 
 def list_counties(state, year, dataset, key):
     """Return {county_fips: short name} for a state, e.g. {'760': 'Richmond'}."""
-    year = "2020" if dataset == "dec" else year
     data = _api_get(f"{API_BASE}/{year}/{DATASETS[dataset]['path']}",
                     {"get": "NAME", "for": "county:*", "in": f"state:{state}"}, key)
     full = {county: name.split(",")[0] for name, _st, county in data[1:]}
@@ -227,6 +234,124 @@ def table_info(year, table):
     return info
 
 
+# ---------------------------------------------------------------------------
+# Any decennial (U.S. Census) table by number (P1, P12, H1, PCT12, DP1, ...)
+# ---------------------------------------------------------------------------
+# Only years TIGERweb has boundaries for are offered - there is no map to
+# draw for anything older. Each source also says how to tell a real data
+# column from an annotation/footnote flag: 2020-era files mark a flag by
+# adding an extra "A" to the real suffix (N -> NA, C -> CA); 2000/2010-era
+# files mark one with a separate "ERR" suffix instead.
+DECENNIAL_YEARS = ["2020", "2010", "2000"]
+DECENNIAL_SOURCES_BY_YEAR = {
+    "2020": [
+        ("dec/pl", "2020 Census Redistricting Data (PL 94-171)", "block group", "A"),
+        ("dec/dhc", "2020 Census Demographic and Housing Characteristics", "block group", "A"),
+        ("dec/dp", "2020 Census Demographic Profile", "tract", "A"),
+    ],
+    "2010": [
+        ("dec/pl", "2010 Census Redistricting Data (PL 94-171)", "block group", "ERR"),
+        ("dec/sf1", "2010 Census Summary File 1", "block group", "ERR"),
+    ],
+    "2000": [
+        ("dec/pl", "2000 Census Redistricting Data (PL 94-171)", "block group", None),
+        ("dec/sf1", "2000 Census Summary File 1", "block group", None),
+        ("dec/sf3", "2000 Census Summary File 3 (sample data)", "tract", None),
+    ],
+}
+# TIGERweb (the Census Bureau's boundary service) only publishes map layers
+# for 2020 and 2010. 2000 and older decennial tables exist in the data API
+# but have no matching map service - those years are data-table only.
+DECENNIAL_HAS_BOUNDARIES = {"2020": True, "2010": True, "2000": False}
+_dec_table_cache = {}
+
+
+def decennial_years_for(table):
+    """Which of the supported decennial years actually have this table, in
+    the app's year order (newest first). Used to build the year dropdown
+    once someone has typed a table number."""
+    table = table.strip().upper()
+    years = []
+    for year in DECENNIAL_YEARS:
+        for path, *_ in DECENNIAL_SOURCES_BY_YEAR[year]:
+            try:
+                r = _get(f"{API_BASE}/{year}/{path}/groups/{table}.json")
+            except requests.RequestException:
+                continue
+            if r.status_code == 200:
+                years.append(year)
+                break
+    return years
+
+
+def decennial_table_info(year, table):
+    table = table.strip().upper()
+    if not re.fullmatch(r"[A-Z]{1,4}\d{1,4}[A-Z]{0,2}", table):
+        raise CensusError(f"“{table}” doesn't look like a decennial table number. "
+                          "Examples: P1 (race), P12 (age/sex), H1 (housing), DP1 (profile).")
+    if year not in DECENNIAL_SOURCES_BY_YEAR:
+        raise CensusError(f"{year} isn't a supported decennial Census year. "
+                          f"Choose from: {', '.join(DECENNIAL_YEARS)}.")
+    k = (year, table)
+    if k in _dec_table_cache:
+        return _dec_table_cache[k]
+    tried = []
+    for path, source, smallest, ann_suffix in DECENNIAL_SOURCES_BY_YEAR[year]:
+        try:
+            r = _get(f"{API_BASE}/{year}/{path}/groups/{table}.json")
+        except requests.RequestException as e:
+            tried.append(f"{source}: could not reach it ({e})")
+            continue
+        if r.status_code == 404:
+            tried.append(f"{source}: no table {table}")
+            continue
+        if r.status_code != 200:
+            tried.append(f"{source}: error {r.status_code}")
+            continue
+        try:
+            variables = r.json()["variables"]
+        except (ValueError, KeyError):
+            tried.append(f"{source}: could not read its description of {table}")
+            continue
+        title = ""
+        try:
+            g2 = _get(f"{API_BASE}/{year}/{path}/groups.json", want_json=True)
+            title = next((g["description"] for g in g2.get("groups", []) if g["name"] == table), "")
+        except (requests.RequestException, ValueError):
+            pass
+        data_vars = sorted(v for v in variables if v not in ("GEO_ID", "NAME")
+                          and (not ann_suffix or not v.endswith(ann_suffix)))
+        if not title and data_vars:
+            title = variables[data_vars[0]].get("concept", "")
+        info = {
+            "table": table, "year": year, "path": path, "source": source, "smallest": smallest,
+            "title": (title or table).strip(), "variables": data_vars,
+            "labels": {v: clean_label(variables[v]["label"]) for v in data_vars},
+        }
+        _dec_table_cache[k] = info
+        return info
+    raise CensusError(f"Table {table} is not in any {year} Census file. Checked: "
+                      f"{'; '.join(tried)}. Check the number at data.census.gov.")
+
+
+def decennial_custom_group(year, table):
+    """Build a topic for any decennial table, in the same shape as a
+    VARIABLE_GROUPS entry - no margin-of-error variant, since the decennial
+    Census is a full count, not a sample."""
+    info = decennial_table_info(year, table)
+    cols = info["variables"]
+    return {
+        "label": f"{info['table']}: {info['title']}",
+        "description": f"{info['source']}, table {info['table']}, {len(cols)} columns.",
+        "dataset": "dec", "path": info["path"], "source": info["source"],
+        "table": info["table"], "smallest": info["smallest"], "year": year,
+        "variables": [f"group({info['table']})"],
+        "rename_map": {v: v for v in cols},
+        "definitions": {v: info["labels"][v] for v in cols},
+        "map_field": cols[0] if cols else None,
+    }
+
+
 def custom_group(year, table, include_moe=True):
     """Build a topic for any table, in the same shape as VARIABLE_GROUPS entries."""
     info = table_info(year, table)
@@ -246,7 +371,6 @@ def fetch_census(group_key, state, counties, geography, year, key):
     """Download one topic for the chosen localities and return (DataFrame, request URL)."""
     group = _group(group_key)
     dataset = group["dataset"]
-    year = "2020" if dataset == "dec" else year
     geo = GEOGRAPHIES[geography]
     url = f"{API_BASE}/{year}/{_path(group)}"
     counties_str = ",".join(counties)
@@ -288,7 +412,9 @@ def fetch_census(group_key, state, counties, geography, year, key):
 # TIGERweb boundaries
 # ---------------------------------------------------------------------------
 def _tiger_service(dataset, year):
-    if dataset == "dec" or year == "2020":     # 2020 ACS uses 2020 Census boundaries
+    if dataset == "dec":
+        return f"{TIGER_BASE}/tigerWMS_Census{year}/MapServer"
+    if year == "2020":     # 2020 ACS uses 2020 Census boundaries
         return f"{TIGER_BASE}/tigerWMS_Census2020/MapServer"
     return f"{TIGER_BASE}/tigerWMS_ACS{year}/MapServer"
 
@@ -340,29 +466,40 @@ def fetch_boundaries(state, counties, geography, year, dataset):
 def build_dataset(group_key, state, counties, county_names, geography, year, key):
     group = _group(group_key)
     dataset = group["dataset"]
-    year = "2020" if dataset == "dec" else year
+    has_boundaries = DECENNIAL_HAS_BOUNDARIES.get(year, True) if dataset == "dec" else True
 
     data, url = fetch_census(group_key, state, counties, geography, year, key)
-    shapes = fetch_boundaries(state, counties, geography, year, dataset)
 
     data.insert(1, "locality", data["county"].map(county_names))
     data.insert(2, "year", year)
     data.insert(3, "source", _source(group))
+    data = data.drop(columns=["state", "county", "tract", "blockgroup"], errors="ignore")
 
-    merged = shapes.merge(data.drop(columns=["state", "county", "tract", "blockgroup"],
-                                    errors="ignore"), on="GEOID", how="inner")
+    notes = {
+        "has_boundaries": has_boundaries,
+        "url": url.replace(f"key={key}", "key=YOUR_KEY") if key else url,
+    }
+
+    if not has_boundaries:
+        cols = ["GEOID", "locality", "year", "source"]
+        data = data[cols + [c for c in data.columns if c not in cols]]
+        notes.update({"rows_data": len(data), "rows_shapes": 0, "rows_joined": len(data),
+                      "no_shape": [], "no_data": []})
+        return data, notes
+
+    shapes = fetch_boundaries(state, counties, geography, year, dataset)
+    merged = shapes.merge(data, on="GEOID", how="inner")
     merged = gpd.GeoDataFrame(merged, geometry="geometry", crs="EPSG:4326")
     cols = ["GEOID", "GEO_NAME", "locality", "year", "source"]
     merged = merged[cols + [c for c in merged.columns if c not in cols]]
 
-    notes = {
+    notes.update({
         "rows_data": len(data),
         "rows_shapes": len(shapes),
         "rows_joined": len(merged),
         "no_shape": sorted(set(data["GEOID"]) - set(shapes["GEOID"])),
         "no_data": sorted(set(shapes["GEOID"]) - set(data["GEOID"])),
-        "url": url.replace(f"key={key}", "key=YOUR_KEY") if key else url,
-    }
+    })
     return merged, notes
 
 
@@ -402,7 +539,7 @@ def data_dictionary(gdf, group_key):
         "GEOID": "Census geographic identifier (join key)",
         "GEO_NAME": "Census name of the area",
         "locality": "County or independent city",
-        "year": "Data year (end year of the ACS 5-year period)",
+        "year": "Data year (end year of the ACS 5-year period, or the decennial Census year)",
         "source": "Census product the data comes from",
         "AREALAND": "Land area in square meters",
         "AREAWATER": "Water area in square meters",
@@ -426,7 +563,7 @@ def to_excel(gdf, group_key, about):
     from openpyxl.utils import get_column_letter
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
-        table = pd.DataFrame(gdf.drop(columns="geometry"))
+        table = pd.DataFrame(gdf.drop(columns="geometry", errors="ignore"))
         table.to_excel(xw, sheet_name="Data", index=False)
         data_dictionary(gdf, group_key).to_excel(xw, sheet_name="README", index=False)
         pd.DataFrame(list(about.items()), columns=["Item", "Value"]).to_excel(
@@ -478,4 +615,4 @@ def to_geopackage(gdf, name):
 
 
 def to_csv(gdf):
-    return pd.DataFrame(gdf.drop(columns="geometry")).to_csv(index=False).encode("utf-8")
+    return pd.DataFrame(gdf.drop(columns="geometry", errors="ignore")).to_csv(index=False).encode("utf-8")
