@@ -405,6 +405,11 @@ def fetch_census(group_key, state, counties, geography, year, key):
 
     if group.get("derive"):
         out = group["derive"](out)
+
+    # Hand back the original Census variable codes as column names, not the
+    # readable names used internally - matching what data.census.gov shows.
+    reverse = {v: k for k, v in group["rename_map"].items() if k != v}
+    out = out.rename(columns=reverse)
     return out, shown_url
 
 
@@ -534,7 +539,7 @@ def shapefile_names(columns, table=None):
 
 def data_dictionary(gdf, group_key):
     group = _group(group_key)
-    reverse = {v: k for k, v in group["rename_map"].items()}
+    forward = group["rename_map"]  # Census variable code -> readable name used internally
     base_defs = {
         "GEOID": "Census geographic identifier (join key)",
         "GEO_NAME": "Census name of the area",
@@ -549,12 +554,12 @@ def data_dictionary(gdf, group_key):
     for c in gdf.columns:
         if c == "geometry":
             continue
+        friendly = forward.get(c, c)
         rows.append({
             "Field Name": c,
             "Shapefile Field": shp[c],
-            "Census Variable": reverse.get(c, "calculated" if c in group["definitions"]
-                                           and c not in reverse else ""),
-            "Description": group["definitions"].get(c, base_defs.get(c, "")),
+            "Census Variable": c if c in forward else ("calculated" if friendly in group["definitions"] else ""),
+            "Description": group["definitions"].get(friendly, base_defs.get(c, "")),
         })
     return pd.DataFrame(rows)
 
@@ -585,7 +590,7 @@ def shapefile_columns(gdf, group_key):
     group = _group(group_key)
     cols = [c for c in gdf.columns if c != "geometry"]
     if len(cols) > SHP_MAX_FIELDS:
-        moe = {v for v in group["rename_map"].values() if v.endswith(("M", "_MOE"))}
+        moe = {k for k in group["rename_map"] if k.endswith("M")} | {c for c in cols if c.endswith("_MOE")}
         cols = [c for c in cols if c not in moe]
     return cols[:SHP_MAX_FIELDS], len([c for c in gdf.columns if c != "geometry"])
 

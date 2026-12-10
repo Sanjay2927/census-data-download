@@ -357,7 +357,8 @@ if not res:
 
 gdf, notes, gkey = res["gdf"], res["notes"], res["group"]
 g = gkey if isinstance(gkey, dict) else VARIABLE_GROUPS[gkey]
-moe_names = {v for v in g["rename_map"].values() if v.endswith(("M", "_MOE"))}
+moe_names = ({k for k in g["rename_map"] if k.endswith("M")}
+             | {c for c in gdf.columns if c.endswith("_MOE")})
 
 
 def moe_of(col):
@@ -424,9 +425,14 @@ with tab_map:
     else:
         numeric = [c for c in gdf.columns if c not in ("AREALAND", "AREAWATER")
                    and pd.api.types.is_numeric_dtype(gdf[c]) and c not in moe_names]
-        default = g.get("map_field") if g.get("map_field") in numeric else numeric[0]
+        # map_field may be a readable name (presets) or already a raw Census
+        # code (any-table/decennial lookups); translate it to the actual
+        # column name, which is now always the raw Census code where one exists.
+        raw_map_field = next((k for k, v in g["rename_map"].items() if v == g.get("map_field")),
+                             g.get("map_field"))
+        default = raw_map_field if raw_map_field in numeric else numeric[0]
         field = st.selectbox("Color areas by", numeric, index=numeric.index(default),
-                             format_func=lambda c: f"{c} — {g['definitions'].get(c, '')}"[:110])
+                             format_func=lambda c: f"{c} — {g['definitions'].get(g['rename_map'].get(c, c), '')}"[:110])
         is_share = field.startswith("PCT_")
         whole = bool((pd.to_numeric(gdf[field], errors="coerce").dropna() % 1 == 0).all())
 
